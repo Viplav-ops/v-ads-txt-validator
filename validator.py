@@ -1,7 +1,7 @@
 import os
 import io
 import sqlite3
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, Optional
 
 import pandas as pd
 import requests
@@ -38,7 +38,7 @@ def init_db_from_excel():
           Col 0: Domain
           Col 3: Account Manager
           Col 6: Master ads.txt lines (all partners)
-      - Last sheet = Account Managers List -> ignored
+      - Last sheet = Account Manager List -> ignored
       - All sheets in between = Demand Partners
           Col 4: Integration Type (Prebid / VAST / Other)
           Col 6: Partner-specific ads.txt lines
@@ -54,34 +54,42 @@ def init_db_from_excel():
     cur = conn.cursor()
 
     # Create tables
-    cur.execute("""
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS domains (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             domain TEXT UNIQUE,
             account_manager TEXT
         )
-    """)
-    cur.execute("""
+        """
+    )
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS partners (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT UNIQUE,
             integration_type TEXT
         )
-    """)
-    cur.execute("""
+        """
+    )
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS partner_lines (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             partner_id INTEGER,
             line TEXT,
             FOREIGN KEY(partner_id) REFERENCES partners(id)
         )
-    """)
-    cur.execute("""
+        """
+    )
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS master_lines (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             line TEXT UNIQUE
         )
-    """)
+        """
+    )
 
     conn.commit()
 
@@ -123,7 +131,7 @@ def init_db_from_excel():
         if domain:
             cur.execute(
                 "INSERT OR IGNORE INTO domains(domain, account_manager) VALUES (?, ?)",
-                (domain, account_manager)
+                (domain, account_manager),
             )
 
     # Populate master_lines table
@@ -132,7 +140,9 @@ def init_db_from_excel():
         for line in text.split("\n"):
             ln = line.strip().lower()
             if ln:
-                cur.execute("INSERT OR IGNORE INTO master_lines(line) VALUES (?)", (ln,))
+                cur.execute(
+                    "INSERT OR IGNORE INTO master_lines(line) VALUES (?)", (ln,)
+                )
 
     # Partner sheets: all between MASTER and last sheet
     for sheet in sheet_names[1:-1]:
@@ -155,7 +165,7 @@ def init_db_from_excel():
         partner_name = sheet.strip()
         cur.execute(
             "INSERT OR IGNORE INTO partners(name, integration_type) VALUES (?, ?)",
-            (partner_name, integration_type)
+            (partner_name, integration_type),
         )
         cur.execute("SELECT id FROM partners WHERE name = ?", (partner_name,))
         row = cur.fetchone()
@@ -170,11 +180,10 @@ def init_db_from_excel():
                 if ln:
                     cur.execute(
                         "INSERT INTO partner_lines(partner_id, line) VALUES (?, ?)",
-                        (pid, ln)
+                        (pid, ln),
                     )
                     cur.execute(
-                        "INSERT OR IGNORE INTO master_lines(line) VALUES (?)",
-                        (ln,)
+                        "INSERT OR IGNORE INTO master_lines(line) VALUES (?)", (ln,)
                     )
 
     conn.commit()
@@ -207,16 +216,39 @@ def get_partner_lines(partner_id: int) -> List[str]:
     cur.execute("SELECT line FROM partner_lines WHERE partner_id = ?", (partner_id,))
     lines = [r[0] for r in cur.fetchall()]
     conn.close()
-    return sorted(list(set(lines)))
+    # do NOT sort if you ever want to preserve order; but for display order doesn't matter
+    return list(dict.fromkeys(lines))  # preserve insertion order, remove dups
+
+
+def get_partner_first_line(partner_id: int) -> Optional[str]:
+    """Return the first line for a partner based on insertion order (Excel row order)."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT line FROM partner_lines WHERE partner_id = ? ORDER BY id ASC LIMIT 1",
+        (partner_id,),
+    )
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else None
 
 
 def get_master_lines() -> List[str]:
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("SELECT line FROM master_lines")
+    cur.execute("SELECT line FROM master_lines ORDER BY id")
     lines = [r[0] for r in cur.fetchall()]
     conn.close()
-    return sorted(list(set(lines)))
+    return list(dict.fromkeys(lines))
+
+
+def get_master_first_line() -> Optional[str]:
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT line FROM master_lines ORDER BY id ASC LIMIT 1")
+    row = cur.fetchone()
+    conn.close()
+    return row[0] if row else None
 
 
 def add_domain(domain: str, account_manager: str):
@@ -227,13 +259,9 @@ def add_domain(domain: str, account_manager: str):
     if not d:
         return
     cur.execute(
-        "INSERT OR IGNORE INTO domains(domain, account_manager) VALUES (?, ?)",
-        (d, am)
+        "INSERT OR IGNORE INTO domains(domain, account_manager) VALUES (?, ?)", (d, am)
     )
-    cur.execute(
-        "UPDATE domains SET account_manager = ? WHERE domain = ?",
-        (am, d)
-    )
+    cur.execute("UPDATE domains SET account_manager = ? WHERE domain = ?", (am, d))
     conn.commit()
     conn.close()
 
@@ -249,7 +277,7 @@ def add_partner(name: str, integration_type: str, lines: List[str]):
     cur = conn.cursor()
     cur.execute(
         "INSERT OR IGNORE INTO partners(name, integration_type) VALUES (?, ?)",
-        (name, integration_type)
+        (name, integration_type),
     )
     cur.execute("SELECT id FROM partners WHERE name = ?", (name,))
     row = cur.fetchone()
@@ -260,14 +288,37 @@ def add_partner(name: str, integration_type: str, lines: List[str]):
 
     for ln in clean_lines:
         cur.execute(
-            "INSERT INTO partner_lines(partner_id, line) VALUES (?, ?)",
-            (pid, ln)
+            "INSERT INTO partner_lines(partner_id, line) VALUES (?, ?)", (pid, ln)
         )
-        cur.execute(
-            "INSERT OR IGNORE INTO master_lines(line) VALUES (?)",
-            (ln,)
-        )
+        cur.execute("INSERT OR IGNORE INTO master_lines(line) VALUES (?)", (ln,))
 
+    conn.commit()
+    conn.close()
+
+
+def delete_partners(names: List[str]):
+    if not names:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    for name in names:
+        cur.execute("SELECT id FROM partners WHERE name = ?", (name,))
+        row = cur.fetchone()
+        if not row:
+            continue
+        pid = row[0]
+        cur.execute("DELETE FROM partner_lines WHERE partner_id = ?", (pid,))
+        cur.execute("DELETE FROM partners WHERE id = ?", (pid,))
+    conn.commit()
+    conn.close()
+
+
+def replace_master_lines(new_lines: List[str]):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM master_lines")
+    for ln in new_lines:
+        cur.execute("INSERT OR IGNORE INTO master_lines(line) VALUES (?)", (ln,))
     conn.commit()
     conn.close()
 
@@ -293,11 +344,18 @@ def fetch_ads_txt(domain: str) -> List[str]:
         return []
 
 
-def summarize_first_line(expected_lines: List[str], live_lines: List[str]) -> str:
-    if not expected_lines:
+def normalize_ads_line(line: str) -> str:
+    """Normalize an ads.txt line for comparison (case + whitespace insensitive)."""
+    return "".join(line.split()).lower()
+
+
+def summarize_first_line(first_line: Optional[str], live_lines: List[str]) -> str:
+    """Return ✅ if partner's first line appears in live ads.txt (normalized), else ❌."""
+    if not first_line:
         return "N/A"
-    first = expected_lines[0]
-    return "✅" if first in live_lines else "❌"
+    first_norm = normalize_ads_line(first_line)
+    live_norms = {normalize_ads_line(ln) for ln in live_lines}
+    return "✅" if first_norm in live_norms else "❌"
 
 
 # ==========================
@@ -314,19 +372,21 @@ partner_rows = get_all_partners()
 partner_name_map = {row[1]: (row[0], row[2]) for row in partner_rows}  # name -> (id, integration)
 all_partner_names = sorted(partner_name_map.keys())
 all_account_managers = sorted({am for am in domain_am_map.values() if am})
-master_lines_list = get_master_lines()
 
-prebid_count = sum(1 for _, _, it in partner_rows if (it or "").lower() == "prebid")
-vast_count = sum(1 for _, _, it in partner_rows if (it or "").lower() == "vast")
+master_lines_list = get_master_lines()
+prebid_partners = [name for (_id, name, it) in partner_rows if (it or "").lower() == "prebid"]
+vast_partners = [name for (_id, name, it) in partner_rows if (it or "").lower() == "vast"]
+prebid_count = len(prebid_partners)
+vast_count = len(vast_partners)
 
 # ==========================
-# LIGHT THEME / STYLING
+# LIGHT / SIMPLE STYLING
 # ==========================
 st.markdown(
     """
 <style>
 .big-title {
-    font-size:30px !important;
+    font-size:26px !important;
     font-weight:700 !important;
     color:#111111;
 }
@@ -359,250 +419,145 @@ st.markdown(f"<div class='big-title'>{APP_TITLE}</div>", unsafe_allow_html=True)
 st.markdown("")
 
 # ==========================
-# RIGHT-SIDE INFORMATION CENTER (IC)
+# LAYOUT: LEFT (filters) + RIGHT (IC)
 # ==========================
-
 col_left, col_info = st.columns([0.7, 0.3])
 
+# ---------- RIGHT: INFORMATION CENTER ----------
 with col_info:
     st.markdown("### IC")
-
-    # Basic counts
     st.markdown("<div class='info-box'>", unsafe_allow_html=True)
-    st.markdown(f"<div class='metric-label'>Total Domains</div>", unsafe_allow_html=True)
-    st.markdown(f"<div class='metric-value'>{len(all_domains)}</div>", unsafe_allow_html=True)
-
-    st.markdown(f"<div class='metric-label'>Demand Partners</div>", unsafe_allow_html=True)
-    st.markdown(f"<div class='metric-value'>{len(all_partner_names)}</div>", unsafe_allow_html=True)
-
-    st.markdown(f"<div class='metric-label'>Master Lines</div>", unsafe_allow_html=True)
-    st.markdown(f"<div class='metric-value'>{len(master_lines_list)}</div>", unsafe_allow_html=True)
-
-    st.markdown(f"<div class='metric-label'>Prebid Partners</div>", unsafe_allow_html=True)
-    st.markdown(f"<div class='metric-value'>{prebid_count}</div>", unsafe_allow_html=True)
-
-    st.markdown(f"<div class='metric-label'>VAST Partners</div>", unsafe_allow_html=True)
-    st.markdown(f"<div class='metric-value'>{vast_count}</div>", unsafe_allow_html=True)
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    st.markdown("### Details")
-
-    # ---------- EXPANDER: PREBID PARTNERS ----------
-    prebid_partners = [(pid, name) for (pid, name, it) in partner_rows if (it or "").lower() == "prebid"]
-
-    with st.expander("Prebid Partners", expanded=False):
-        if not prebid_partners:
-            st.info("No Prebid partners found.")
-        else:
-            for pid, name in prebid_partners:
-                colA, colB = st.columns([0.8, 0.2])
-                colA.write(name)
-
-                if colB.button("❌", key=f"del_prebid_{pid}"):
-                    # Delete partner + lines, and clean up master_lines if unused elsewhere
-                    conn = get_conn()
-                    cur = conn.cursor()
-
-                    # Get lines for this partner
-                    cur.execute("SELECT line FROM partner_lines WHERE partner_id = ?", (pid,))
-                    lines_to_check = {r[0] for r in cur.fetchall()}
-
-                    # Delete partner lines & partner
-                    cur.execute("DELETE FROM partner_lines WHERE partner_id = ?", (pid,))
-                    cur.execute("DELETE FROM partners WHERE id = ?", (pid,))
-
-                    # Remove from master_lines if no longer used by any other partner
-                    for ln in lines_to_check:
-                        cur.execute("SELECT COUNT(*) FROM partner_lines WHERE line = ?", (ln,))
-                        cnt = cur.fetchone()[0]
-                        if cnt == 0:
-                            cur.execute("DELETE FROM master_lines WHERE line = ?", (ln,))
-
-                    conn.commit()
-                    conn.close()
-                    st.warning(f"Deleted Prebid partner: {name}")
-                    st.experimental_rerun()
-
-    # ---------- EXPANDER: VAST PARTNERS ----------
-    vast_partners = [(pid, name) for (pid, name, it) in partner_rows if (it or "").lower() == "vast"]
-
-    with st.expander("VAST Partners", expanded=False):
-        if not vast_partners:
-            st.info("No VAST partners found.")
-        else:
-            for pid, name in vast_partners:
-                colA, colB = st.columns([0.8, 0.2])
-                colA.write(name)
-
-                if colB.button("❌", key=f"del_vast_{pid}"):
-                    # Delete partner + lines, and clean up master_lines if unused elsewhere
-                    conn = get_conn()
-                    cur = conn.cursor()
-
-                    cur.execute("SELECT line FROM partner_lines WHERE partner_id = ?", (pid,))
-                    lines_to_check = {r[0] for r in cur.fetchall()}
-
-                    cur.execute("DELETE FROM partner_lines WHERE partner_id = ?", (pid,))
-                    cur.execute("DELETE FROM partners WHERE id = ?", (pid,))
-
-                    for ln in lines_to_check:
-                        cur.execute("SELECT COUNT(*) FROM partner_lines WHERE line = ?", (ln,))
-                        cnt = cur.fetchone()[0]
-                        if cnt == 0:
-                            cur.execute("DELETE FROM master_lines WHERE line = ?", (ln,))
-
-                    conn.commit()
-                    conn.close()
-                    st.warning(f"Deleted VAST partner: {name}")
-                    st.experimental_rerun()
-
-    # ---------- EXPANDER: MASTER LINES ----------
-with st.expander("Master Lines (Edit / Copy / Download)", expanded=False):
-
-    # Convert master lines to editable text
-    master_text = "\n".join(master_lines_list)
-
-    st.markdown("##### All Master Lines (one per line)")
-    edited_master_text = st.text_area(
-        "Edit Master Lines",
-        value=master_text,
-        height=250,
-        key="master_lines_pad"
+    st.markdown("<div class='metric-label'>Total Domains</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='metric-value'>{len(all_domains)}</div>", unsafe_allow_html=True
     )
 
-    colA, colB, colC = st.columns([0.33, 0.33, 0.33])
+    st.markdown("<div class='metric-label'>Demand Partners</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='metric-value'>{len(all_partner_names)}</div>",
+        unsafe_allow_html=True,
+    )
 
-    # COPY BUTTON (JS)
-    with colA:
-        copy_js = """
-        <script>
-        function copyMasterLines() {
-            var textarea = document.querySelector('textarea[data-testid="stTextArea-input"]');
-            if (textarea) {
-                navigator.clipboard.writeText(textarea.value);
-            }
-        }
-        </script>
-        """
-        st.markdown(copy_js, unsafe_allow_html=True)
+    st.markdown("<div class='metric-label'>Master Lines</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='metric-value'>{len(master_lines_list)}</div>",
+        unsafe_allow_html=True,
+    )
 
-        st.markdown(
-            "<button onclick='copyMasterLines()' "
-            "style='padding:8px 12px; background:#444; color:white; border-radius:5px;'>"
-            "📋 Copy All</button>",
-            unsafe_allow_html=True
+    st.markdown("<div class='metric-label'>Prebid Partners</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='metric-value'>{prebid_count}</div>", unsafe_allow_html=True
+    )
+
+    st.markdown("<div class='metric-label'>VAST Partners</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='metric-value'>{vast_count}</div>", unsafe_allow_html=True
+    )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    # --- IC Details: Prebid / VAST lists, Master line editor, Partner manager ---
+    with st.expander("Prebid Partners", expanded=False):
+        if prebid_partners:
+            st.write(", ".join(prebid_partners))
+        else:
+            st.caption("No Prebid partners found.")
+
+    with st.expander("VAST Partners", expanded=False):
+        if vast_partners:
+            st.write(", ".join(vast_partners))
+        else:
+            st.caption("No VAST partners found.")
+
+    with st.expander("Master Lines Editor", expanded=False):
+        current_master = get_master_lines()
+        master_text = "\n".join(current_master)
+        edited_master = st.text_area(
+            "Master Lines (one per line)",
+            value=master_text,
+            height=200,
+            key="master_lines_editor",
         )
 
-    # SAVE BUTTON
-    with colB:
-        if st.button("💾 Save Changes", key="ml_bulk_save"):
-            new_lines = [
-                ln.strip().lower()
-                for ln in edited_master_text.split("\n")
-                if ln.strip()
-            ]
+        col_ml1, col_ml2 = st.columns(2)
+        with col_ml1:
+            if st.button("Save Master Lines", key="save_master_lines"):
+                new_lines = [
+                    ln.strip().lower()
+                    for ln in edited_master.splitlines()
+                    if ln.strip()
+                ]
+                # remove duplicates, preserve order
+                new_lines = list(dict.fromkeys(new_lines))
+                replace_master_lines(new_lines)
+                st.success("Master lines updated. (App will use new lines on next run.)")
 
-            conn = get_conn()
-            cur = conn.cursor()
+        with col_ml2:
+            dl_bytes = io.BytesIO(master_text.encode("utf-8"))
+            st.download_button(
+                label="Download Master Lines",
+                data=dl_bytes,
+                file_name="master_lines.txt",
+                mime="text/plain",
+                key="download_master_lines",
+            )
 
-            # Delete OLD master lines
-            cur.execute("DELETE FROM master_lines")
-
-            # Insert new master lines
-            for ln in new_lines:
-                cur.execute("INSERT OR IGNORE INTO master_lines(line) VALUES (?)", (ln,))
-
-            # Remove lines from partner_lines if deleted from master
-            cur.execute("SELECT DISTINCT line FROM partner_lines")
-            partner_all_lines = {r[0] for r in cur.fetchall()}
-            removed_lines = partner_all_lines - set(new_lines)
-
-            for ln in removed_lines:
-                cur.execute("DELETE FROM partner_lines WHERE line = ?", (ln,))
-
-            conn.commit()
-            conn.close()
-
-            st.success("Master lines updated successfully.")
-            st.experimental_rerun()
-
-    # DOWNLOAD BUTTON
-    with colC:
-        download_lines = "\n".join(master_lines_list)
-        st.download_button(
-            label="⬇️ Download TXT",
-            data=download_lines,
-            file_name="master_lines.txt",
-            mime="text/plain",
-            key="download_master_txt"
+    with st.expander("Demand Partners Manager", expanded=False):
+        del_select = st.multiselect(
+            "Select partners to delete from DB",
+            options=all_partner_names,
+            key="delete_partners_select",
         )
+        if st.button("Delete Selected Partners", key="delete_partners_button"):
+            if not del_select:
+                st.warning("No partners selected.")
+            else:
+                delete_partners(del_select)
+                st.success(
+                    f"Deleted {len(del_select)} partner(s) from database. "
+                    "They will disappear from lists on next run."
+                )
 
-# ==========================
-# SIDEBAR — Manage Data
-# ==========================
-
+# ---------- SIDEBAR: Manage Data ----------
 st.sidebar.header("Manage Data")
 
-# Add Domain Section (expander) - Option A logic
+# Add Domain
 with st.sidebar.expander("➕ Add / Update Domain", expanded=False):
     new_dom = st.text_input("Domain (example.com)", key="new_domain_input").strip().lower()
 
-    am_mode = st.radio(
-        "Account Manager",
-        ["Select existing", "Add new"],
-        index=0,
-        key="am_mode_radio"
+    existing_am = st.selectbox(
+        "Select existing Account Manager",
+        ["(None)"] + all_account_managers,
+        key="existing_am_select",
     )
 
-    selected_existing_am = None
-    new_am_custom = ""
-
-    if am_mode == "Select existing":
-        selected_existing_am = st.selectbox(
-            "Select existing Account Manager",
-            ["(None)"] + all_account_managers,
-            key="existing_am_select"
-        )
-    else:
-        new_am_custom = st.text_input(
-            "New Account Manager Name",
-            key="new_am_input"
-        ).strip()
+    new_am_custom = st.text_input(
+        "Or add new Account Manager", key="new_am_input"
+    ).strip()
 
     if st.button("Save Domain", key="save_domain_button"):
         if not new_dom:
             st.sidebar.error("Domain cannot be empty.")
         else:
-            if am_mode == "Add new":
-                if not new_am_custom:
-                    st.sidebar.error("Please enter a new Account Manager name.")
-                else:
-                    am_to_use = new_am_custom
+            if new_am_custom:
+                am_to_use = new_am_custom
+            elif existing_am != "(None)":
+                am_to_use = existing_am
             else:
-                if selected_existing_am and selected_existing_am != "(None)":
-                    am_to_use = selected_existing_am
-                else:
-                    am_to_use = ""
+                am_to_use = ""
 
-            if am_mode == "Add new" and not new_am_custom:
-                # error already shown
-                pass
-            else:
-                add_domain(new_dom, am_to_use)
-                st.sidebar.success(f"Domain '{new_dom}' saved successfully.")
-                st.experimental_rerun()
+            add_domain(new_dom, am_to_use)
+            st.sidebar.success(f"Domain '{new_dom}' saved successfully.")
 
-# Add Partner Section (expander) - clean style
+# Add Partner
 with st.sidebar.expander("➕ Add Demand Partner", expanded=False):
     new_partner = st.text_input("Partner Name", key="new_partner_input").strip()
     new_integration = st.selectbox(
         "Integration Type",
         ["Prebid", "VAST", "Other"],
-        key="new_partner_integration"
+        key="new_partner_integration",
     )
     new_lines = st.text_area(
-        "Ads.txt Lines (one per line)",
-        key="new_partner_lines"
+        "Ads.txt Lines (one per line)", key="new_partner_lines"
     ).strip()
 
     if st.button("Save Partner", key="save_partner_button"):
@@ -614,15 +569,13 @@ with st.sidebar.expander("➕ Add Demand Partner", expanded=False):
             line_list = [ln for ln in new_lines.splitlines() if ln.strip()]
             add_partner(new_partner, new_integration, line_list)
             st.sidebar.success(f"Partner '{new_partner}' added successfully.")
-            st.experimental_rerun()
 
 st.sidebar.markdown("---")
 st.sidebar.caption("Developed by **Viplav Ganguli**")
 
 # ==========================
-# MAIN FILTER SECTION (NO TITLE)
+# MAIN FILTER SECTION
 # ==========================
-
 with col_left:
     c1, c2, c3 = st.columns(3)
 
@@ -630,7 +583,7 @@ with col_left:
         selected_am = st.selectbox(
             "Account Manager",
             ["(All)"] + all_account_managers,
-            key="filter_am"
+            key="filter_am",
         )
 
     with c2:
@@ -638,28 +591,28 @@ with col_left:
             "Domains",
             all_domains,
             default=[],
-            key="filter_domains"
+            key="filter_domains",
         )
 
     with c3:
         integration_filter = st.selectbox(
             "Integration Type",
             ["(All)", "Prebid", "VAST", "Other"],
-            key="filter_integration"
+            key="filter_integration",
         )
 
     pasted_domains_text = st.text_area(
         "Paste Domains (optional)",
         placeholder="example.com, testsite.com\nOR\npaste one per line",
         height=80,
-        key="pasted_domains"
+        key="pasted_domains",
     )
 
     selected_partners = st.multiselect(
         "Demand Partners",
         ["(All)"] + all_partner_names,
         default=["(All)"],
-        key="filter_partners"
+        key="filter_partners",
     )
 
     st.markdown("---")
@@ -678,21 +631,20 @@ with col_left:
                     if d:
                         pasted_domains.add(d)
 
+            # base domains = selected from dropdown + pasted ones
             final_domains = set(selected_domains)
+            final_domains.update(pasted_domains)
 
-            # Add valid pasted domains
-            for d in pasted_domains:
-                if d in all_domains:
-                    final_domains.add(d)
-
-            # If still empty, use all domains
+            # If nothing selected/pasted, use all DB domains
             if not final_domains:
                 final_domains = set(all_domains)
 
-            # Filter by account manager
+            # Filter by account manager (only for domains that have AM in DB)
             if selected_am != "(All)":
                 final_domains = {
-                    d for d in final_domains if domain_am_map.get(d, "") == selected_am
+                    d
+                    for d in final_domains
+                    if domain_am_map.get(d, "") == selected_am
                 }
 
             final_domains = sorted(final_domains)
@@ -742,46 +694,77 @@ with col_left:
                         expected_lines = get_partner_lines(pid)
                         if not expected_lines:
                             continue
+                        first_line = get_partner_first_line(pid)
 
                         for dom in final_domains:
                             live_lines = domain_live_lines[dom]
-                            live_set = set(live_lines)
+                            live_norms = {
+                                normalize_ads_line(ln) for ln in live_lines
+                            }
 
-                            domain_present = [ln for ln in expected_lines if ln in live_set]
-                            domain_missing = [ln for ln in expected_lines if ln not in live_set]
+                            domain_present = [
+                                ln
+                                for ln in expected_lines
+                                if normalize_ads_line(ln) in live_norms
+                            ]
+                            domain_missing = [
+                                ln
+                                for ln in expected_lines
+                                if normalize_ads_line(ln) not in live_norms
+                            ]
 
                             present_by_domain[dom].update(domain_present)
                             missing_by_domain[dom].update(domain_missing)
 
-                            results.append({
-                                "Domain": dom,
-                                "Account Manager": domain_am_map.get(dom, ""),
-                                "Demand Partner": pname,
-                                "Present Lines": len(domain_present),
-                                "Missing Lines": len(domain_missing),
-                                "First Line": summarize_first_line(expected_lines, live_lines),
-                            })
+                            results.append(
+                                {
+                                    "Domain": dom,
+                                    "Account Manager": domain_am_map.get(dom, ""),
+                                    "Demand Partner": pname,
+                                    "Present Lines": len(domain_present),
+                                    "Missing Lines": len(domain_missing),
+                                    "First Line": summarize_first_line(
+                                        first_line, live_lines
+                                    ),
+                                }
+                            )
                 else:
                     # No specific partners -> use MASTER lines
                     expected_lines = master_lines_list
+                    master_first = get_master_first_line()
+
                     for dom in final_domains:
                         live_lines = domain_live_lines[dom]
-                        live_set = set(live_lines)
+                        live_norms = {
+                            normalize_ads_line(ln) for ln in live_lines
+                        }
 
-                        domain_present = [ln for ln in expected_lines if ln in live_set]
-                        domain_missing = [ln for ln in expected_lines if ln not in live_set]
+                        domain_present = [
+                            ln
+                            for ln in expected_lines
+                            if normalize_ads_line(ln) in live_norms
+                        ]
+                        domain_missing = [
+                            ln
+                            for ln in expected_lines
+                            if normalize_ads_line(ln) not in live_norms
+                        ]
 
                         present_by_domain[dom].update(domain_present)
                         missing_by_domain[dom].update(domain_missing)
 
-                        results.append({
-                            "Domain": dom,
-                            "Account Manager": domain_am_map.get(dom, ""),
-                            "Demand Partner": "MASTER (All)",
-                            "Present Lines": len(domain_present),
-                            "Missing Lines": len(domain_missing),
-                            "First Line": summarize_first_line(expected_lines, live_lines),
-                        })
+                        results.append(
+                            {
+                                "Domain": dom,
+                                "Account Manager": domain_am_map.get(dom, ""),
+                                "Demand Partner": "MASTER (All)",
+                                "Present Lines": len(domain_present),
+                                "Missing Lines": len(domain_missing),
+                                "First Line": summarize_first_line(
+                                    master_first, live_lines
+                                ),
+                            }
+                        )
 
                 if not results:
                     st.warning("No ads.txt lines found for the current selection.")
@@ -800,7 +783,9 @@ with col_left:
                     # Excel in-memory
                     output_excel = io.BytesIO()
                     with pd.ExcelWriter(output_excel, engine="openpyxl") as writer:
-                        df_summary.to_excel(writer, index=False, sheet_name="Summary")
+                        df_summary.to_excel(
+                            writer, index=False, sheet_name="Summary"
+                        )
                     output_excel.seek(0)
 
                     # CSV in-memory
@@ -812,8 +797,11 @@ with col_left:
                             label="📥 Download Excel Summary",
                             data=output_excel,
                             file_name="ads_txt_summary.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            key="download_excel"
+                            mime=(
+                                "application/"
+                                "vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                            ),
+                            key="download_excel",
                         )
                     with dl2:
                         st.download_button(
@@ -821,7 +809,7 @@ with col_left:
                             data=csv_data,
                             file_name="ads_txt_summary.csv",
                             mime="text/csv",
-                            key="download_csv"
+                            key="download_csv",
                         )
 
                     # --- Domain-specific combined lines ---
@@ -841,20 +829,27 @@ with col_left:
                         )
 
                         with colp:
-                            st.markdown("**Present Lines (Combined across selected partners)**")
+                            st.markdown(
+                                "**Present Lines (Combined across selected partners)**"
+                            )
                             st.text_area(
                                 f"Present Lines - {dom}",
                                 value=present_text,
                                 height=150,
-                                key=f"present_{dom}"
+                                key=f"present_{dom}",
                             )
                         with colm:
-                            st.markdown("**Missing Lines (Combined across selected partners)**")
+                            st.markdown(
+                                "**Missing Lines (Combined across selected partners)**"
+                            )
                             st.text_area(
                                 f"Missing Lines - {dom}",
                                 value=missing_text,
                                 height=150,
-                                key=f"missing_{dom}"
+                                key=f"missing_{dom}",
                             )
     else:
-        st.info("Set your filters, optionally paste domains, then click **Validate ads.txt**.")
+        st.info(
+            "Select any combination of filters (or paste domains) and click "
+            "**Validate ads.txt**."
+        )
